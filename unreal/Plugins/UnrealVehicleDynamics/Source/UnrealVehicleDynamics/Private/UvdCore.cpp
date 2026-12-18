@@ -5,3 +5,4 @@
 #include "geodesy.cpp"
 #include "marine_integrator.cpp"
 #include "rigid_body.cpp"
+#include "waves.cpp"

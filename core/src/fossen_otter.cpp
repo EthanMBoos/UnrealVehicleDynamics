@@ -288,6 +288,13 @@ OtterModelOutput evaluate_fossen_otter(const OtterState& state,
     output.valid = false;
     return output;
   }
+  if (environment.local_water_plane &&
+      (!std::isfinite(environment.local_water_plane->center_height_up_m) ||
+       !std::isfinite(environment.local_water_plane->longitudinal_slope) ||
+       !std::isfinite(environment.local_water_plane->lateral_slope))) {
+    output.valid = false;
+    return output;
+  }
 
   const Quaternion q = normalize_quaternion(state.body.q_body_to_ned);
   const Matrix3 body_to_ned = q.toRotationMatrix();
@@ -357,6 +364,19 @@ OtterModelOutput evaluate_fossen_otter(const OtterState& state,
           output.restoring_offset_down_roll_pitch.x(),
       rpy.x() - output.restoring_offset_down_roll_pitch.y(),
       rpy.y() - output.restoring_offset_down_roll_pitch.z(), 0.0;
+  if (environment.local_water_plane) {
+    const auto& plane = *environment.local_water_plane;
+    // Downward plane normal in heading-aligned NED is proportional to
+    // (slope_forward, slope_starboard, 1). ZYX gives bow-up positive pitch
+    // and starboard-up negative roll, including the combined-slope geometry.
+    const double water_pitch_rad = std::atan(plane.longitudinal_slope);
+    const double water_roll_rad = std::atan2(
+        -plane.lateral_slope, std::hypot(1.0, plane.longitudinal_slope));
+    displacement(2) = state.body.position_ned_m.z() + plane.center_height_up_m -
+                      output.restoring_offset_down_roll_pitch.x();
+    displacement(3) -= water_roll_rad;
+    displacement(4) -= water_pitch_rad;
+  }
   const Vector6 hydrostatic_load = -model.hydrostatic_stiffness * displacement;
   output.hydrostatic_wrench = wrench_from_vector(hydrostatic_load);
 

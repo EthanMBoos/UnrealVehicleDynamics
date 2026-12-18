@@ -11,6 +11,7 @@
 #include "Dom/JsonObject.h"
 #include "Eigen/Eigenvalues"
 #include "Engine/StaticMesh.h"
+#include "EngineUtils.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/WorldSettings.h"
 #include "HAL/CriticalSection.h"
@@ -22,6 +23,7 @@
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialInterface.h"
 #include "Misc/FileHelper.h"
+#include "Misc/LargeWorldRenderPosition.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeLock.h"
 #include "Physics/Experimental/PhysInterface_Chaos.h"
@@ -32,7 +34,11 @@
 #include "Serialization/JsonSerializer.h"
 #include "SocketSubsystem.h"
 #include "Sockets.h"
+#include "TimerManager.h"
 #include "UObject/SoftObjectPath.h"
+#include "UvdWaveDiagnostics.h"
+#include "WaterBodyComponent.h"
+#include "WaterBodyOceanActor.h"
 #include "uvd/core.hpp"
 #include "uvd/marine.hpp"
 
@@ -110,6 +116,27 @@ struct FUvdVehicleRuntime {
   TUniquePtr<IFileHandle> TruthFile;
   TUniquePtr<IFileHandle> ExchangeFile;
   ACesiumGeoreference* Georeference = nullptr;
+  bool WaterPlaneDiagnostics = false;
+  FCriticalSection WaterPlaneSnapshotMutex;
+  FUvdOtterWaveSnapshot WaterPlaneSnapshot;
+  bool HasWaterPlaneSnapshot = false;
+  FTimerHandle WaterPlaneDiagnosticTimer;
+  // Filled once on the game thread before enabling async ticks; immutable
+  // after.
+  bool GerstnerWavePhysics = false;
+  std::vector<uvd::WaveComponent> GerstnerWaves;
+  uvd::WaterSamplePoints GerstnerPointsBodyM;
+  double GerstnerMeanUpM = 0.0;
+  bool WaterSurfaceDiagnostics = false;
+  FUvdWaterSurfaceSnapshot WaterSurfaceSnapshot;
+  bool HasWaterSurfaceSnapshot = false;
+  TUniquePtr<IFileHandle> WaterSurfaceFile;
+  FTimerHandle WaterSurfaceTimer;
+  bool AlignWaveTime = false;        // Immutable after startup.
+  uvd::WaveTimeAlignment WaveClock;  // Async thread only.
+  double MeasuredWaveTimeOffsetS =
+      0.0;  // Protected by WaterPlaneSnapshotMutex.
+  uint64 LastOffsetMeasurementStep = MAX_uint64;  // Game thread only.
 };
 
 namespace {
@@ -964,10 +991,62 @@ void UUvdVehicleComponent::BeginPlay() {
     return;
   }
   SetInitialState();
+  if (!ConfigureGerstnerWaves()) {
+    Runtime->Failed = true;
+    return;
+  }
   Runtime->PreviousState = Runtime->InitialState;
   RegisterReleaseBarrier(*Runtime);
   if (Runtime->PlantType == EUvdPlantType::FossenOtter && Runtime->OpenLoop) {
     Runtime->Released = true;
+  }
+  Runtime->WaterPlaneDiagnostics =
+      Runtime->PlantType == EUvdPlantType::FossenOtter &&
+      (Runtime->GerstnerWavePhysics ||
+       FParse::Param(FCommandLine::Get(),
+                     TEXT("UvdOtterWaterPlaneDiagnostics")));
+  if (Runtime->WaterPlaneDiagnostics) {
+    GetWorld()->GetTimerManager().SetTimer(
+        Runtime->WaterPlaneDiagnosticTimer, this,
+        &UUvdVehicleComponent::LogWaterPlaneDiagnostics, 1.0F,
+        FTimerManagerTimerParameters{.bLoop = true, .bMaxOncePerFrame = true});
+    UE_LOG(LogUvdVehicle, Display,
+           TEXT("UVD Otter water plane diagnostic enabled: cadence=1 s; "
+                "game-thread water queries, committed async pose"));
+  }
+  FString SurfaceCsvPath;
+  if (Runtime->GerstnerWavePhysics &&
+      FParse::Value(FCommandLine::Get(), TEXT("UvdWaterSurfaceCsv="),
+                    SurfaceCsvPath)) {
+    SurfaceCsvPath =
+        FPaths::ConvertRelativePathToFull(FPaths::ProjectDir(), SurfaceCsvPath);
+    IFileManager::Get().MakeDirectory(*FPaths::GetPath(SurfaceCsvPath), true);
+    Runtime->WaterSurfaceFile.Reset(
+        FPlatformFileManager::Get().GetPlatformFile().OpenWrite(
+            *SurfaceCsvPath));
+    if (Runtime->WaterSurfaceFile &&
+        WriteUtf8(*Runtime->WaterSurfaceFile, UvdWaterSurfaceCsvHeader())) {
+      Runtime->WaterSurfaceFile->Flush();
+      Runtime->WaterSurfaceDiagnostics = true;
+      UE_LOG(LogUvdVehicle, Display,
+             TEXT("UVD water surface CSV: %s cadence_s=0.1; exact solver input "
+                  "pose/plane; CPU queries only, no GPU readback"),
+             *SurfaceCsvPath);
+    } else {
+      Runtime->WaterSurfaceFile.Reset();
+      UE_LOG(LogUvdVehicle, Error, TEXT("Cannot open water surface CSV: %s"),
+             *SurfaceCsvPath);
+    }
+  }
+  if (Runtime->AlignWaveTime) {
+    Runtime->WaterSurfaceDiagnostics =
+        true;  // Offset measurement needs snapshots, not a CSV.
+  }
+  if (Runtime->WaterSurfaceDiagnostics) {
+    GetWorld()->GetTimerManager().SetTimer(
+        Runtime->WaterSurfaceTimer, this,
+        &UUvdVehicleComponent::LogWaterSurfaceDiagnostics, 0.1F,
+        FTimerManagerTimerParameters{.bLoop = true, .bMaxOncePerFrame = true});
   }
   SetAsyncPhysicsTickEnabled(true);
   UE_LOG(
@@ -980,6 +1059,10 @@ void UUvdVehicleComponent::BeginPlay() {
 void UUvdVehicleComponent::EndPlay(const EEndPlayReason::Type EndPlayReason) {
   SetAsyncPhysicsTickEnabled(false);
   if (Runtime) {
+    GetWorld()->GetTimerManager().ClearTimer(
+        Runtime->WaterPlaneDiagnosticTimer);
+    GetWorld()->GetTimerManager().ClearTimer(Runtime->WaterSurfaceTimer);
+    Runtime->WaterSurfaceFile.Reset();
     UnregisterReleaseBarrier(*Runtime);
     CloseSockets(*Runtime);
     Runtime->TruthFile.Reset();
@@ -988,6 +1071,162 @@ void UUvdVehicleComponent::EndPlay(const EEndPlayReason::Type EndPlayReason) {
   delete Runtime;
   Runtime = nullptr;
   Super::EndPlay(EndPlayReason);
+}
+
+bool UUvdVehicleComponent::ConfigureGerstnerWaves() {
+  Runtime->AlignWaveTime =
+      FParse::Param(FCommandLine::Get(), TEXT("UvdAlignWaveTime"));
+  if (!FParse::Param(FCommandLine::Get(), TEXT("UvdGerstnerWavePhysics"))) {
+    if (Runtime->AlignWaveTime) {
+      UE_LOG(LogUvdVehicle, Error,
+             TEXT("Wave time alignment requires Gerstner physics"));
+    }
+    return !Runtime->AlignWaveTime;
+  }
+  if (Runtime->PlantType != EUvdPlantType::FossenOtter ||
+      FParse::Param(FCommandLine::Get(), TEXT("UvdWavePhysics"))) {
+    UE_LOG(LogUvdVehicle, Error,
+           TEXT("Gerstner coupling requires Otter and cannot be combined with "
+                "the sine mode"));
+    return false;
+  }
+  AWaterBodyOcean* Ocean = nullptr;
+  for (TActorIterator<AWaterBodyOcean> It(GetWorld()); It; ++It) {
+    if (Ocean) {
+      UE_LOG(LogUvdVehicle, Error,
+             TEXT("Gerstner coupling requires one ocean"));
+      return false;
+    }
+    Ocean = *It;
+  }
+  UWaterBodyComponent* Water = Ocean ? Ocean->GetWaterBodyComponent() : nullptr;
+  if (!ReadUvdGerstnerWaves(Water, Runtime->GerstnerWaves) ||
+      Runtime->GerstnerWaves.size() != 8) {
+    UE_LOG(LogUvdVehicle, Error,
+           TEXT("Gerstner coupling requires the eight generated waves"));
+    return false;
+  }
+  const auto Query = Water->TryQueryWaterInfoClosestToWorldLocation(
+      Body->GetComponentLocation(), EWaterBodyQueryFlags::ComputeLocation |
+                                        EWaterBodyQueryFlags::ComputeDepth |
+                                        EWaterBodyQueryFlags::IncludeWaves);
+  if (!Query.HasValue() || Query.GetValue().IsInExclusionVolume() ||
+      GetWorld()->OriginLocation != FIntVector::ZeroValue) {
+    UE_LOG(LogUvdVehicle, Error,
+           TEXT("Gerstner coupling: unavailable mean datum or rebased world"));
+    return false;
+  }
+  const FVector OriginWorldCm =
+      Runtime->Georeference->TransformLongitudeLatitudeHeightPositionToUnreal(
+          FVector{Runtime->Origin.longitude_deg, Runtime->Origin.latitude_deg,
+                  Runtime->Origin.ellipsoid_height_m});
+  Runtime->GerstnerMeanUpM =
+      0.01 * (Query.GetValue().GetWaterPlaneLocation().Z - OriginWorldCm.Z);
+  Runtime->GerstnerPointsBodyM =
+      uvd::otter_water_sample_points_body_m(Runtime->OtterModel.parameters);
+  Runtime->GerstnerWavePhysics = true;
+  if (Runtime->AlignWaveTime) {
+    UE_LOG(LogUvdVehicle, Display,
+           TEXT("UVD wave time alignment enabled: measured game-thread offset "
+                "at 10 Hz; "
+                "max correction rate=0.25 s/s; bounded phase advance through "
+                "pause/resume"));
+  }
+  UE_LOG(
+      LogUvdVehicle, Display,
+      TEXT("UVD Gerstner physics enabled: count=8 mean_up_run_m=%.12g "
+           "base_clock=async_SimTime epoch_s=0 initial_offset_s=0 alignment=%d "
+           "attenuation_applied=0 query_attenuation=%.9g dt_s=%.12g "
+           "plane_held_during_RK4=1; fixed local world frame, raw waves"),
+      Runtime->GerstnerMeanUpM, Runtime->AlignWaveTime,
+      Query.GetValue().GetWaveInfo().AttenuationFactor, Runtime->FixedDtS);
+  return true;
+}
+
+void UUvdVehicleComponent::LogWaterPlaneDiagnostics() {
+  if (!Runtime || !Runtime->WaterPlaneDiagnostics) {
+    return;
+  }
+  FUvdOtterWaveSnapshot Snapshot;
+  {
+    FScopeLock Lock(&Runtime->WaterPlaneSnapshotMutex);
+    if (!Runtime->HasWaterPlaneSnapshot) {
+      return;
+    }
+    Snapshot = Runtime->WaterPlaneSnapshot;
+  }
+  AWaterBodyOcean* Ocean = nullptr;
+  for (TActorIterator<AWaterBodyOcean> It(GetWorld()); It; ++It) {
+    if (Ocean) {
+      UE_LOG(LogUvdVehicle, Warning,
+             TEXT("UVD Otter water plane diagnostic skipped: multiple oceans"));
+      return;
+    }
+    Ocean = *It;
+  }
+  const FVector RunOriginWorldCm =
+      Runtime->Georeference->TransformLongitudeLatitudeHeightPositionToUnreal(
+          FVector{Runtime->Origin.longitude_deg, Runtime->Origin.latitude_deg,
+                  Runtime->Origin.ellipsoid_height_m});
+  LogUvdOtterWaterPlaneDiagnostics(
+      Ocean, Snapshot,
+      uvd::otter_water_sample_points_body_m(Runtime->OtterModel.parameters),
+      RunOriginWorldCm, GetWorld()->OriginLocation);
+}
+
+void UUvdVehicleComponent::LogWaterSurfaceDiagnostics() {
+  if (!Runtime || !Runtime->WaterSurfaceDiagnostics) {
+    return;
+  }
+  FUvdWaterSurfaceSnapshot Snapshot;
+  {
+    FScopeLock Lock(&Runtime->WaterPlaneSnapshotMutex);
+    if (!Runtime->HasWaterSurfaceSnapshot) {
+      return;
+    }
+    Snapshot = Runtime->WaterSurfaceSnapshot;
+  }
+  AWaterBodyOcean* Ocean = nullptr;
+  for (TActorIterator<AWaterBodyOcean> It(GetWorld()); It; ++It) {
+    if (Ocean) {
+      return;  // The coupling already requires one ocean.
+    }
+    Ocean = *It;
+  }
+  if (Runtime->AlignWaveTime && Ocean && !SimulationPaused &&
+      Snapshot.Step != Runtime->LastOffsetMeasurementStep) {
+    const double WaterTimeS =
+        Ocean->GetWaterBodyComponent()->GetWaveReferenceTime();
+    const double OffsetS = WaterTimeS - Snapshot.OriginalPhysicsTimeS;
+    if (FMath::IsFinite(OffsetS)) {
+      FScopeLock Lock(&Runtime->WaterPlaneSnapshotMutex);
+      Runtime->MeasuredWaveTimeOffsetS = OffsetS;
+      Runtime->LastOffsetMeasurementStep = Snapshot.Step;
+    }
+  }
+  if (!Runtime->WaterSurfaceFile) {
+    return;
+  }
+  const FVector OriginWorldCm =
+      Runtime->Georeference->TransformLongitudeLatitudeHeightPositionToUnreal(
+          FVector{Runtime->Origin.longitude_deg, Runtime->Origin.latitude_deg,
+                  Runtime->Origin.ellipsoid_height_m});
+  const FString Row =
+      UvdWaterSurfaceCsvRow(Ocean, Snapshot, Runtime->GerstnerPointsBodyM,
+                            OriginWorldCm, GetWorld()->GetTimeSeconds());
+  if (!Row.IsEmpty()) {
+    if (!WriteUtf8(*Runtime->WaterSurfaceFile, Row)) {
+      UE_LOG(LogUvdVehicle, Error, TEXT("Could not write water surface CSV"));
+      Runtime->WaterSurfaceFile.Reset();
+      // This timer also publishes the wave-clock offset. Losing diagnostic
+      // output must not stop alignment or flush the now-closed writer.
+      if (!Runtime->AlignWaveTime) {
+        GetWorld()->GetTimerManager().ClearTimer(Runtime->WaterSurfaceTimer);
+      }
+      return;
+    }
+    Runtime->WaterSurfaceFile->Flush();
+  }
 }
 
 void UUvdVehicleComponent::SetSimulationPaused(bool Paused) {
@@ -1253,13 +1492,21 @@ bool UUvdVehicleComponent::ConfigureVisual() {
     const double OffsetCm =
         100.0 * Runtime->OtterModel.parameters.pontoon_centerline_offset_m;
     const double DraftCm = 100.0 * Runtime->OtterModel.loaded_draft_m;
+    // Nominal 80 kg visual calibration, not measured hull geometry. Extend
+    // only the bottom; the existing pontoon top/freeboard stays fixed.
+    // Set this extra depth to zero (or use the flag) to restore the old mesh.
+    const double ExtraDepthCm =
+        FParse::Param(FCommandLine::Get(), TEXT("UvdLegacyPontoonVisual"))
+            ? 0.0
+            : 5.990165;
     for (const double Side : {-1.0, 1.0}) {
-      AddVisualPart(
-          Owner, Body, Side < 0.0 ? TEXT("LeftPontoon") : TEXT("RightPontoon"),
-          Cube, FVector{0.0, Side * OffsetCm, 0.0}, FRotator::ZeroRotator,
-          FVector{LengthCm / 100.0, PontoonWidthCm / 100.0,
-                  FMath::Max(12.0, DraftCm) / 100.0},
-          HullMaterial);
+      AddVisualPart(Owner, Body,
+                    Side < 0.0 ? TEXT("LeftPontoon") : TEXT("RightPontoon"),
+                    Cube, FVector{0.0, Side * OffsetCm, -0.5 * ExtraDepthCm},
+                    FRotator::ZeroRotator,
+                    FVector{LengthCm / 100.0, PontoonWidthCm / 100.0,
+                            (FMath::Max(12.0, DraftCm) + ExtraDepthCm) / 100.0},
+                    HullMaterial);
     }
     AddVisualPart(
         Owner, Body, TEXT("OtterDeck"), Cube, FVector{0.0, 0.0, 22.0},
@@ -1497,10 +1744,55 @@ void UUvdVehicleComponent::AsyncPhysicsTickComponent(float DeltaTime,
       // NED: positive upward displacement means negative down.
       WaveEnvironment.water_surface_down_m -= WaveHeightM;
     }
+    double PhysicsWaveTimeS = Runtime->PhysicsTimeS;
+    double MeasuredOffsetS = 0.0;
+    if (Runtime->AlignWaveTime) {
+      {
+        FScopeLock Lock(&Runtime->WaterPlaneSnapshotMutex);
+        MeasuredOffsetS = Runtime->MeasuredWaveTimeOffsetS;
+      }
+      PhysicsWaveTimeS = Runtime->WaveClock.advance(
+          Runtime->PhysicsTimeS, Runtime->FixedDtS, MeasuredOffsetS);
+    }
+    if (Runtime->GerstnerWavePhysics) {
+      // The game thread copied components and mean datum before async ticks.
+      // Use the committed world pose in the same tile/NE frame as the CPU
+      // diagnostic. No water-body UObject is read on this thread.
+      const FVector Offset =
+          FLargeWorldRenderPosition(FVector{Handle->X()}).GetOffset<double>();
+      const FVector Forward = FQuat{Handle->R()}.GetForwardVector();
+      const auto Sample = uvd::sample_local_water_plane(
+          Runtime->GerstnerWaves, Runtime->GerstnerPointsBodyM,
+          {-0.01 * Offset.Y, 0.01 * Offset.X},
+          FMath::Atan2(Forward.X, -Forward.Y), PhysicsWaveTimeS);
+      if (!Sample.plane) {
+        Runtime->Failed = true;
+        UE_LOG(LogUvdVehicle, Error,
+               TEXT("Gerstner coupling: invalid local plane"));
+        return;
+      }
+      WaveEnvironment.local_water_plane = Sample.plane;
+      WaveEnvironment.local_water_plane->center_height_up_m +=
+          Runtime->GerstnerMeanUpM;
+    }
 
+    FUvdWaterSurfaceSnapshot SurfaceSnapshot;
+    if (Runtime->WaterSurfaceDiagnostics) {
+      SurfaceSnapshot = {.WorldPositionCm = FVector{Handle->X()},
+                         .BodyToWorld = FQuat{Handle->R()},
+                         .PositionNedM = ToUnreal(State.position_ned_m),
+                         .AttitudeDeg = AttitudeDegrees(State.q_body_to_ned),
+                         .UsedPlane = WaveEnvironment.local_water_plane,
+                         .MeanUpM = Runtime->GerstnerMeanUpM,
+                         .PhysicsTimeS = PhysicsWaveTimeS,
+                         .OriginalPhysicsTimeS = Runtime->PhysicsTimeS,
+                         .MeasuredOffsetS = MeasuredOffsetS,
+                         .TimeAlignment = Runtime->AlignWaveTime,
+                         .PlantTimeS = Runtime->Step * Runtime->FixedDtS,
+                         .Step = Runtime->Step};
+    }
     const uvd::OtterModelOutput Model = uvd::evaluate_fossen_otter(
-        Runtime->OtterState, Command, WaveEnvironment,
-        Runtime->OtterModel);
+        Runtime->OtterState, Command, WaveEnvironment, Runtime->OtterModel);
     if (!Model.valid) {
       Runtime->Failed = true;
       UE_LOG(LogUvdVehicle, Error, TEXT("Otter model became invalid"));
@@ -1523,8 +1815,8 @@ void UUvdVehicleComponent::AsyncPhysicsTickComponent(float DeltaTime,
     }
 
     const uvd::OtterState Next = uvd::step_fossen_otter_rk4(
-        Runtime->OtterState, Command, WaveEnvironment,
-        Runtime->OtterModel, Runtime->FixedDtS);
+        Runtime->OtterState, Command, WaveEnvironment, Runtime->OtterModel,
+        Runtime->FixedDtS);
     if (!uvd::is_finite(Next.body)) {
       Runtime->Failed = true;
       UE_LOG(LogUvdVehicle, Error,
@@ -1535,6 +1827,24 @@ void UUvdVehicleComponent::AsyncPhysicsTickComponent(float DeltaTime,
     Runtime->OtterState = Next;
     CommitKinematicState(*Runtime, Handle.operator->(), Next.body);
     ++Runtime->Step;
+    if (Runtime->WaterPlaneDiagnostics) {
+      FScopeLock Lock(&Runtime->WaterPlaneSnapshotMutex);
+      Runtime->WaterPlaneSnapshot = {
+          .WorldPositionCm = FVector{Handle->X()},
+          .BodyToWorld = FQuat{Handle->R()},
+          .PlantPositionNedM = ToUnreal(Next.body.position_ned_m),
+          .AsyncCallbackTimeS = SimTime,
+          .PlantTimeS = Runtime->Step * Runtime->FixedDtS,
+          .Step = Runtime->Step,
+          .GerstnerPhysics = Runtime->GerstnerWavePhysics,
+          .PhysicsWaveTimeS = PhysicsWaveTimeS,
+          .OriginalPhysicsTimeS = SimTime};
+      Runtime->HasWaterPlaneSnapshot = true;
+      if (Runtime->WaterSurfaceDiagnostics) {
+        Runtime->WaterSurfaceSnapshot = SurfaceSnapshot;
+        Runtime->HasWaterSurfaceSnapshot = true;
+      }
+    }
     return;
   }
 
@@ -1608,3 +1918,7 @@ void UUvdVehicleComponent::AsyncPhysicsTickComponent(float DeltaTime,
 }
 
 // UnrealBuildTool cannot compile sources outside a module directly.
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Tests/UvdOtterVisualBounds.inl"
+#include "Tests/UvdWaterSurfaceWriteFailure.inl"
+#endif

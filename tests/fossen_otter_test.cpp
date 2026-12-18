@@ -1,7 +1,9 @@
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <numbers>
 #include <sstream>
 #include <stdexcept>
@@ -153,6 +155,186 @@ void loaded_equilibrium_test() {
               "loaded equilibrium acceleration");
 }
 
+void environment_plane_test() {
+  uvd::OtterEnvironment environment;
+  expect_near(environment.water_surface_down_m, 0.0, 0.0,
+              "default legacy water datum");
+  expect_true(environment.current_ned_mps.isZero(0.0), "default zero current");
+  expect_true(!environment.local_water_plane.has_value(),
+              "default local plane invalid/absent");
+
+  // The original two-member aggregate remains valid and leaves the plane empty.
+  environment = {0.25, {0.1, -0.2, 0.0}};
+  expect_true(!environment.local_water_plane, "legacy aggregate has no plane");
+  environment.local_water_plane =
+      uvd::LocalWaterPlane{.center_height_up_m = -0.25,
+                           .longitudinal_slope = 0.0,
+                           .lateral_slope = 0.0};
+  expect_true(environment.local_water_plane.has_value(), "flat plane present");
+  expect_near(environment.local_water_plane->center_height_up_m,
+              -environment.water_surface_down_m, 0.0,
+              "flat plane total elevation uses opposite NED-down sign");
+  expect_near(environment.local_water_plane->longitudinal_slope, 0.0, 0.0,
+              "flat longitudinal slope");
+  expect_near(environment.local_water_plane->lateral_slope, 0.0, 0.0,
+              "flat lateral slope");
+
+  const auto points =
+      uvd::otter_water_sample_points_body_m(uvd::FossenOtterParameters{});
+  std::array<double, 4> total_surface_up_m;
+  for (int i = 0; i < 4; ++i) {
+    // A nonzero mean datum and uniform attenuation precede the plane fit.
+    const double raw_wave_up_m =
+        0.1 + 0.08 * points[i].x() - 0.06 * points[i].y();
+    total_surface_up_m[i] = -0.25 + 0.5 * raw_wave_up_m;
+  }
+  environment.local_water_plane =
+      uvd::fit_local_water_plane(points, total_surface_up_m);
+  expect_true(environment.local_water_plane.has_value(),
+              "fitted plane present");
+  expect_near(environment.local_water_plane->center_height_up_m, -0.2, 1e-12,
+              "stored total surface elevation");
+  expect_near(environment.local_water_plane->longitudinal_slope, 0.04, 1e-12,
+              "stored longitudinal rise toward bow");
+  expect_near(environment.local_water_plane->lateral_slope, -0.03, 1e-12,
+              "stored lateral fall toward starboard");
+  expect_near(environment.water_surface_down_m, 0.25, 0.0,
+              "plane storage does not overwrite legacy datum");
+  expect_near(environment.current_ned_mps.y(), -0.2, 0.0,
+              "plane storage preserves current");
+
+  const uvd::WaterSamplePoints collinear{{{0, 0}, {1, 0}, {2, 0}, {3, 0}}};
+  environment.local_water_plane =
+      uvd::fit_local_water_plane(collinear, total_surface_up_m);
+  expect_true(!environment.local_water_plane,
+              "invalid fit clears plane validity without a stale valid flag");
+}
+
+void expect_same_state(const uvd::OtterState& actual,
+                       const uvd::OtterState& expected,
+                       const std::string& name) {
+  expect_true(uvd::is_finite(actual), name + " finite");
+  expect_true((actual.body.position_ned_m.array() ==
+               expected.body.position_ned_m.array())
+                  .all(),
+              name + " position");
+  expect_true((actual.body.velocity_body_mps.array() ==
+               expected.body.velocity_body_mps.array())
+                  .all(),
+              name + " velocity");
+  expect_true((actual.body.omega_body_radps.array() ==
+               expected.body.omega_body_radps.array())
+                  .all(),
+              name + " rates");
+  expect_true((actual.body.q_body_to_ned.coeffs().array() ==
+               expected.body.q_body_to_ned.coeffs().array())
+                  .all(),
+              name + " attitude");
+  expect_near(actual.actuators.left_propeller_speed_radps,
+              expected.actuators.left_propeller_speed_radps, 0.0,
+              name + " left shaft");
+  expect_near(actual.actuators.right_propeller_speed_radps,
+              expected.actuators.right_propeller_speed_radps, 0.0,
+              name + " right shaft");
+}
+
+void environment_trajectory_regression_test() {
+  const auto model = uvd::make_fossen_otter_model(uvd::FossenOtterParameters{});
+  const uvd::OtterCommand command{75.0, 75.0};
+  constexpr double dt_s = 1.0 / 120.0;
+  constexpr int steps = 8 * 120;
+  for (bool sine_disturbance : {false, true}) {
+    uvd::OtterState initial;
+    initial.body.position_ned_m = {5.0, -3.0, 0.037712608567758};
+    initial.body.q_body_to_ned =
+        uvd::quaternion_from_euler(0.0, -0.026016442, 0.63);
+    std::array<uvd::OtterState, 3> states{initial, initial, initial};
+    std::array<uvd::OtterEnvironment, 3> environments;
+    environments[1] = {0.0, uvd::Vector3::Zero()};
+    environments[2].local_water_plane = uvd::LocalWaterPlane{};
+    for (int step = 0; step < steps; ++step) {
+      // Mirror the existing Unreal callback's FLOAT SimTime and zero-order
+      // held sine elevation for each RK4 call. This is not a new wave model.
+      const float async_time_s = static_cast<float>(step * dt_s);
+      const double height_up_m =
+          sine_disturbance
+              ? 0.10 * std::sin((2.0 * std::numbers::pi / 3.0) * async_time_s)
+              : 0.0;
+      environments[2].local_water_plane->center_height_up_m = height_up_m;
+      for (int i = 0; i < 3; ++i) {
+        environments[i].water_surface_down_m = -height_up_m;
+        const auto output = uvd::evaluate_fossen_otter(states[i], command,
+                                                       environments[i], model);
+        expect_true(output.valid, "environment regression evaluation valid");
+        if (i > 0) {
+          const auto reference = uvd::evaluate_fossen_otter(
+              states[0], command, environments[0], model);
+          expect_vector_near(wrench_vector(output.hydrostatic_wrench),
+                             wrench_vector(reference.hydrostatic_wrench), 0.0,
+                             "equivalent flat plane preserves restoring loads");
+        }
+      }
+      for (int i = 0; i < 3; ++i) {
+        states[i] = uvd::step_fossen_otter_rk4(states[i], command,
+                                               environments[i], model, dt_s);
+      }
+      for (int i = 1; i < 3; ++i) {
+        expect_same_state(states[i], states[0],
+                          sine_disturbance ? "unchanged sine trajectory"
+                                           : "unchanged calm trajectory");
+      }
+    }
+  }
+}
+
+void water_relative_restoring_test() {
+  uvd::FossenOtterParameters parameters;
+  parameters.payload_mass_kg = 0.0;
+  const auto model = uvd::make_fossen_otter_model(parameters);
+  for (const auto slopes : {uvd::Vector2{0, 0}, uvd::Vector2{0.2, 0},
+                            uvd::Vector2{0, -0.3}, uvd::Vector2{0.2, -0.3}}) {
+    uvd::OtterEnvironment environment;
+    environment.water_surface_down_m = 9.0;  // A valid plane supersedes this.
+    environment.local_water_plane =
+        uvd::LocalWaterPlane{.center_height_up_m = 0.12,
+                             .longitudinal_slope = slopes.x(),
+                             .lateral_slope = slopes.y()};
+    const double pitch_rad = std::atan(slopes.x());
+    const double roll_rad =
+        std::atan2(-slopes.y(), std::hypot(1.0, slopes.x()));
+    uvd::OtterState state;
+    state.body.position_ned_m.z() = -0.12;
+    state.body.q_body_to_ned =
+        uvd::quaternion_from_euler(roll_rad, pitch_rad, 0.0);
+    const auto normal = state.body.q_body_to_ned * uvd::Vector3::UnitZ();
+    expect_true(
+        normal.isApprox(uvd::Vector3{slopes.x(), slopes.y(), 1.0}.normalized(),
+                        1e-12),
+        "water attitude matches plane normal");
+    const auto output =
+        uvd::evaluate_fossen_otter(state, {}, environment, model);
+    expect_true(output.valid, "water-relative equilibrium valid");
+    expect_true(wrench_vector(output.hydrostatic_wrench).norm() < 1e-10,
+                "aligned unloaded boat has zero restoring load");
+  }
+  uvd::OtterEnvironment environment;
+  environment.local_water_plane =
+      uvd::LocalWaterPlane{.center_height_up_m = 0.1,
+                           .longitudinal_slope = 0.2,
+                           .lateral_slope = 0.3};
+  const auto output = uvd::evaluate_fossen_otter({}, {}, environment, model);
+  expect_true(output.hydrostatic_wrench.force_body_N.z() < 0,
+              "rising surface drives upward heave");
+  expect_true(output.hydrostatic_wrench.moment_body_Nm.x() < 0,
+              "starboard-up surface drives negative roll");
+  expect_true(output.hydrostatic_wrench.moment_body_Nm.y() > 0,
+              "bow-up surface drives positive pitch");
+  environment.local_water_plane->lateral_slope =
+      std::numeric_limits<double>::quiet_NaN();
+  expect_true(!uvd::evaluate_fossen_otter({}, {}, environment, model).valid,
+              "nonfinite plane rejected");
+}
+
 void convergence_test() {
   const uvd::FossenOtterModel model =
       uvd::make_fossen_otter_model(uvd::FossenOtterParameters{});
@@ -277,6 +459,9 @@ int main() {
     actuator_test();
     unloaded_equilibrium_test();
     loaded_equilibrium_test();
+    environment_plane_test();
+    environment_trajectory_regression_test();
+    water_relative_restoring_test();
     mss_derivative_test();
     convergence_test();
     std::cout << "fossen_otter_test: all checks passed\n";

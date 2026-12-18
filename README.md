@@ -121,6 +121,8 @@ python run.py otter-open-loop
 python run.py otter-open-loop --waves
 python run.py otter-open-loop --wave-physics
 python run.py otter-open-loop --waves --wave-physics
+python run.py otter-open-loop --gerstner-wave-physics
+python run.py otter-open-loop --gerstner-wave-physics --align-wave-time
 ```
 
 - Default: Calm-water Fossen dynamics.
@@ -128,13 +130,21 @@ python run.py otter-open-loop --waves --wave-physics
 - `--wave-physics`: Enables a preliminary sinusoidal water-elevation
   disturbance in the Fossen model (10 cm amplitude, 3 s period).
 - Both flags: Enables visual waves and wave physics independently.
+- `--gerstner-wave-physics`: Enables the generated visual Gerstner field and
+  couples its four-point water plane to heave, roll and pitch restoring loads.
+  Uses raw wave heights and async time by default; mutually exclusive with
+  `--wave-physics`.
+- `--align-wave-time`: With Gerstner physics, applies bounded alignment to
+  Unreal's water clock. Optional `--water-surface-diagnostics` writes CPU surface
+  comparisons and can be used with or without alignment.
 
-The physics disturbance is spatially uniform and is not yet
+The legacy sine disturbance is spatially uniform and is not yet
 synchronized with Unreal's visual waves. It is an experimental
 heave-response model, not a validated wave-force or capsizing model.
 
-See [Otter Water Experiment](docs/OTTER_WATER.md) for implementation
-details, experimental findings, and limitations.
+See the [water-model assumptions and limitations](docs/WATER.md#minimal-gerstner-coupling-current)
+and [validation reproduction instructions](docs/WATER.md#reproduce-the-gerstner-validation-from-a-checkout).
+The [original sine-wave experiment](docs/OTTER_WATER.md) records the earlier baseline.
 
 
 `run.py` builds the core and Unreal plugin with hot reload disabled, builds the

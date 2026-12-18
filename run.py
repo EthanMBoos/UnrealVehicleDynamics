@@ -415,20 +415,29 @@ def main():
     profile_name = sys.argv[1] if len(sys.argv) > 1 else "plane"
 
     options = sys.argv[2:]
-    allowed_options = {"--waves", "--wave-physics"}
+    allowed_options = {"--waves", "--wave-physics", "--water-plane-diagnostics",
+                       "--gerstner-wave-physics", "--water-surface-diagnostics", "--align-wave-time"}
 
     if (profile_name not in PROFILES
             or any(option not in allowed_options for option in options)
             or len(options) != len(set(options))
-            or (options and not profile_name.startswith("otter"))):
+            or (options and not profile_name.startswith("otter"))
+            or ({"--wave-physics", "--gerstner-wave-physics"} <= set(options))
+            or ({"--water-surface-diagnostics", "--align-wave-time"}.intersection(options)
+                and "--gerstner-wave-physics" not in options)):
         choices = " | ".join(PROFILES)
         raise RuntimeError(
             f"usage: ./run.py [{choices}] "
-            "[--waves] [--wave-physics] (Otter only)"
+            "[--waves] [--wave-physics | --gerstner-wave-physics] "
+            "[--water-plane-diagnostics] [--water-surface-diagnostics] "
+            "[--align-wave-time] (Otter only; --water-surface-diagnostics "
+            "and --align-wave-time require --gerstner-wave-physics)"
         )
 
-    visual_waves = "--waves" in options
+    gerstner_physics = "--gerstner-wave-physics" in options
+    visual_waves = "--waves" in options or gerstner_physics
     wave_physics = "--wave-physics" in options
+    water_plane_diagnostics = "--water-plane-diagnostics" in options
 
     profile = PROFILES[profile_name]
     editor = unreal_editor()
@@ -464,6 +473,14 @@ def main():
         unreal_command.append("-UvdVisualWaves")
     if wave_physics:
         unreal_command.append("-UvdWavePhysics")
+    if gerstner_physics:
+        unreal_command.append("-UvdGerstnerWavePhysics")
+    if "--align-wave-time" in options:
+        unreal_command.append("-UvdAlignWaveTime")
+    if "--water-surface-diagnostics" in options:
+        unreal_command.append(f"-UvdWaterSurfaceCsv={run_dir / 'water-surface.csv'}")
+    if water_plane_diagnostics:
+        unreal_command.append("-UvdOtterWaterPlaneDiagnostics")
 
     unreal = subprocess.Popen(unreal_command)
     if not profile["image"]:

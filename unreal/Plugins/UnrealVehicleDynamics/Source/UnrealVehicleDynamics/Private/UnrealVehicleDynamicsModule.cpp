@@ -1,14 +1,16 @@
 #include "Components/BoxComponent.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
-#include "GerstnerWaterWaves.h"
 #include "GameFramework/Actor.h"
+#include "GerstnerWaterWaves.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "Modules/ModuleManager.h"
 #include "PhysicsEngine/PhysicsSettings.h"
+#include "TimerManager.h"
 #include "UvdVehicleComponent.h"
+#include "UvdWaveDiagnostics.h"
 #include "WaterBodyOceanActor.h"
 
 class FUnrealVehicleDynamicsModule final : public IModuleInterface {
@@ -66,9 +68,10 @@ class FUnrealVehicleDynamicsModule final : public IModuleInterface {
     if (!World || !World->IsGameWorld()) {
       return;
     }
-    if (FParse::Param(FCommandLine::Get(), TEXT("UvdVisualWaves"))) {
+    if (FParse::Param(FCommandLine::Get(), TEXT("UvdVisualWaves")) ||
+        FParse::Param(FCommandLine::Get(), TEXT("UvdGerstnerWavePhysics"))) {
       for (TActorIterator<AWaterBodyOcean> Ocean(World); Ocean; ++Ocean) {
-        // Decorative waves only. The C++ marine solver keeps its own datum.
+        // One realized field for rendering and the optional Gerstner coupling.
         UGerstnerWaterWaves* Waves = NewObject<UGerstnerWaterWaves>(*Ocean);
         UGerstnerWaterWaveGeneratorSimple* Generator =
             NewObject<UGerstnerWaterWaveGeneratorSimple>(Waves);
@@ -80,13 +83,46 @@ class FUnrealVehicleDynamicsModule final : public IModuleInterface {
         Generator->MaxAmplitude = 15.0F;
         Generator->WindAngleDeg = 30.0F;
         Generator->DirectionAngularSpreadDeg = 45.0F;
+        // The simple generator interpolates these endpoints without remapping.
+        // Zero steepness removes horizontal displacement, retaining wave
+        // height.
+        Generator->SmallWaveSteepness = 0.0F;
+        Generator->LargeWaveSteepness = 0.0F;
         Waves->GerstnerWaveGenerator = Generator;
         Waves->RecomputeWaves(false);
-        Ocean->SetWaterWaves(Waves);
+        const TArray<FGerstnerWave>& Components = Waves->GetGerstnerWaves();
         UE_LOG(LogTemp, Display,
-               TEXT("UVD visual waves enabled: %s, 8 waves, 2-12 m wavelengths, "
-                    "5-15 cm component amplitudes; boat physics unchanged"),
-               *Ocean->GetName());
+               TEXT("UVD visual wave components: ocean=%s count=%d "
+                    "(dimensionless)"),
+               *Ocean->GetName(), Components.Num());
+        for (int32 Index = 0; Index < Components.Num(); ++Index) {
+          const FGerstnerWave& Wave = Components[Index];
+          // UE's WaveSpeed is angular frequency, not linear propagation speed.
+          UE_LOG(LogTemp, Display,
+                 TEXT("UVD visual wave component: ocean=%s index=%d "
+                      "wavelength=%.9g cm amplitude=%.9g cm "
+                      "direction_xy=(%.9g,%.9g) (dimensionless) "
+                      "phase_offset=%.9g rad wave_speed=%.9g rad/s "
+                      "steepness=%.9g (dimensionless)"),
+                 *Ocean->GetName(), Index, Wave.WaveLength, Wave.Amplitude,
+                 Wave.Direction.X, Wave.Direction.Y, Wave.PhaseOffset,
+                 Wave.WaveSpeed, Wave.Steepness);
+        }
+        Ocean->SetWaterWaves(Waves);
+        if (FParse::Param(FCommandLine::Get(), TEXT("UvdWaveDiagnostics"))) {
+          const TWeakObjectPtr<AWaterBodyOcean> WeakOcean(*Ocean);
+          FTimerHandle DiagnosticTimer;
+          World->GetTimerManager().SetTimer(
+              DiagnosticTimer, FTimerDelegate::CreateLambda([WeakOcean]() {
+                LogUvdWaveDiagnostics(WeakOcean.Get());
+              }),
+              1.0F, false);
+        }
+        UE_LOG(
+            LogTemp, Display,
+            TEXT("UVD visual waves enabled: %s, 8 waves, 2-12 m wavelengths, "
+                 "5-15 cm component amplitudes; coupling is separately opt-in"),
+            *Ocean->GetName());
       }
     }
     FString PlaneRunPath;
