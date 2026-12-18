@@ -1,0 +1,163 @@
+{
+  "provenance": {
+    "date": "2026-12-01",
+    "engine": "Unreal 5.8",
+    "platform": "Windows Win64",
+    "compiler": "MSVC 14.44",
+    "truth_precision": "time 6 decimal places; other fields 9 decimal places",
+    "scope": "CPU equations and trajectories; no GPU or physical validation"
+  },
+  "configuration": "examples/otter-wave-validation.json",
+  "configuration_sha256": "d6946084d94241439500e57868ed208adc467b77ee7e0bc65cdcd3da0900ad98",
+  "parameters_sha256": "979be8fd8461935014e6130fd116c27aa97bfe8fa4c2ec0528c7897808207e63",
+  "legacy_duration_s": 8,
+  "gerstner_duration_s": 30,
+  "components": [
+    {
+      "index": 0,
+      "wavelength_cm": 1200.0,
+      "amplitude_cm": 15.0,
+      "direction_x": 0.866025404,
+      "direction_y": 0.5,
+      "phase_rad": 0.0,
+      "omega_radps": 2.26523018,
+      "steepness": 0.0
+    },
+    {
+      "index": 1,
+      "wavelength_cm": 965.625,
+      "amplitude_cm": 12.65625,
+      "direction_x": 0.50142228,
+      "direction_y": 0.865202692,
+      "phase_rad": 0.0,
+      "omega_radps": 2.52521729,
+      "steepness": 0.0
+    },
+    {
+      "index": 2,
+      "wavelength_cm": 762.5,
+      "amplitude_cm": 10.625,
+      "direction_x": 0.985213665,
+      "direction_y": -0.171330194,
+      "phase_rad": 0.0,
+      "omega_radps": 2.84173155,
+      "steepness": 0.0
+    },
+    {
+      "index": 3,
+      "wavelength_cm": 590.625,
+      "amplitude_cm": 8.90625,
+      "direction_x": 0.680438317,
+      "direction_y": 0.732805361,
+      "phase_rad": 0.0,
+      "omega_radps": 3.22884417,
+      "steepness": 0.0
+    },
+    {
+      "index": 4,
+      "wavelength_cm": 450.0,
+      "amplitude_cm": 7.5,
+      "direction_x": 0.393839089,
+      "direction_y": 0.919179402,
+      "phase_rad": 0.0,
+      "omega_radps": 3.6991055,
+      "steepness": 0.0
+    },
+    {
+      "index": 5,
+      "wavelength_cm": 340.625,
+      "amplitude_cm": 6.40625,
+      "direction_x": 0.292321115,
+      "direction_y": 0.956320221,
+      "phase_rad": 0.0,
+      "omega_radps": 4.25172043,
+      "steepness": 0.0
+    },
+    {
+      "index": 6,
+      "wavelength_cm": 262.5,
+      "amplitude_cm": 5.625,
+      "direction_x": 0.961232034,
+      "direction_y": 0.275740778,
+      "phase_rad": 0.0,
+      "omega_radps": 4.84326601,
+      "steepness": 0.0
+    },
+    {
+      "index": 7,
+      "wavelength_cm": 215.625,
+      "amplitude_cm": 5.15625,
+      "direction_x": 0.892582558,
+      "direction_y": 0.450883995,
+      "phase_rad": 0.0,
+      "omega_radps": 5.34383965,
+      "steepness": 0.0
+    }
+  ],
+  "fixtures": {
+    "calm": {
+      "records": 161,
+      "records_sha256": "c3cf2450db1112456489e95fe371a2100b577671c45a1292b08f34bdc7aaa99b"
+    },
+    "sine": {
+      "records": 161,
+      "records_sha256": "5b8b144a2e77440bd4d969fd3e8efc5b8dcd50f61487acb075ad49da87419fa4"
+    },
+    "gerstner": {
+      "records": 601,
+      "records_sha256": "cbf9a430bcf041d1ee564539d6e35621f0401b4678caf72ae7d060a2db9e112c"
+    }
+  },
+  "historical_rendered_reference": {
+    "unaligned": {
+      "duration_s": 30,
+      "steady_start_s": 5,
+      "samples": 301,
+      "steady_raw_point_rms_m": 0.14860216938599619,
+      "steady_clock_residual_range_s": [
+        0.22667884826660156,
+        0.2506294250488281
+      ],
+      "full_surface_rms_m": 0.13513473567852663,
+      "motion_ranges": {
+        "heave_up_m": [
+          -0.446245192,
+          0.373468156
+        ],
+        "roll_deg": [
+          -23.302022044,
+          23.229856939
+        ],
+        "pitch_deg": [
+          -12.232946372,
+          11.074570964
+        ]
+      }
+    },
+    "aligned": {
+      "duration_s": 30,
+      "steady_start_s": 5,
+      "samples": 301,
+      "steady_raw_point_rms_m": 0.004901455312892295,
+      "steady_clock_residual_range_s": [
+        -0.024328231811523438,
+        0.02313375473022461
+      ],
+      "full_surface_rms_m": 0.08616261402919437,
+      "motion_ranges": {
+        "heave_up_m": [
+          -0.471078839,
+          0.388441844
+        ],
+        "roll_deg": [
+          -21.185689364,
+          24.28448494
+        ],
+        "pitch_deg": [
+          -13.200367687,
+          11.060423226
+        ]
+      }
+    }
+  }
+}

@@ -33,7 +33,8 @@ add_library(uvd_core STATIC
   core/src/fossen_otter.cpp
   core/src/geodesy.cpp
   core/src/marine_integrator.cpp
-  core/src/rigid_body.cpp)
+  core/src/rigid_body.cpp
+  core/src/waves.cpp)
 target_include_directories(uvd_core PUBLIC core/include)
 target_link_libraries(uvd_core PUBLIC Eigen3::Eigen)
 
@@ -62,6 +63,18 @@ if(BUILD_TESTING)
       -Wno-deprecated-declarations)
   endif()
   add_test(NAME fossen_otter COMMAND fossen_otter_test)
+  add_executable(waves_test tests/waves_test.cpp)
+  target_link_libraries(waves_test PRIVATE uvd_core)
+  add_test(NAME waves COMMAND waves_test)
+  # Offline timestep experiment; uses the production model and RK4 unchanged.
+  add_executable(otter_wave_convergence
+    validation/otter_wave_convergence.cpp cli/config.cpp)
+  target_include_directories(otter_wave_convergence PRIVATE cli)
+  target_link_libraries(otter_wave_convergence PRIVATE
+    uvd_core nlohmann_json::nlohmann_json)
   add_test(NAME dual_contract
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/dual_contract_test.py)
+  add_test(NAME validation_process
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/validation_process_test.py)
+  set_tests_properties(validation_process PROPERTIES TIMEOUT 60)
 endif()

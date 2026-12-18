@@ -28,12 +28,18 @@ class UNREALVEHICLEDYNAMICS_API UUvdVehicleComponent : public UActorComponent {
   bool IsSimulationPaused() const { return SimulationPaused; }
 
  private:
+  friend class FUvdWaterSurfaceWriteFailureTest;
+  friend class FUvdOtterVisualBoundsTest;
+
   bool LoadConfiguration();
   bool OpenTruthOutput();
   bool ConfigureBody();
   bool ConfigureVisual();
   bool ConfigureCesium();
+  bool ConfigureGerstnerWaves();
   void SetInitialState();
+  void LogWaterPlaneDiagnostics();
+  void LogWaterSurfaceDiagnostics();
 
   UPROPERTY(Transient)
   TObjectPtr<UPrimitiveComponent> Body;

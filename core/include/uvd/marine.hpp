@@ -2,9 +2,11 @@
 #define UNREALVEHICLEDYNAMICS_CORE_INCLUDE_UVD_MARINE_HPP_
 
 #include <Eigen/Cholesky>
+#include <optional>
 #include <string>
 
 #include "uvd/rigid_body.hpp"
+#include "uvd/waves.hpp"
 
 namespace uvd {
 
@@ -34,8 +36,21 @@ struct OtterCommand {
 };
 
 struct OtterEnvironment {
+  // Legacy scalar datum, positive down in the run's NED frame. Used whenever
+  // no local plane is supplied (including the legacy sine disturbance).
   double water_surface_down_m{};
   Vector3 current_ned_mps = Vector3::Zero();
+  // Empty means no valid local plane. Presence declares finite plane data at
+  // this evaluation's vessel body origin (midships), in its yaw-aligned
+  // horizontal frame: x forward, y starboard, elevation positive up.
+  // center_height_up_m is TOTAL surface elevation relative to the run NED
+  // origin (mean datum + wave displacement), not raw wave displacement or a
+  // correction to water_surface_down_m. Positive slopes rise bow/starboard;
+  // corresponding NED down = -(center_height_up_m + slope_x*x + slope_y*y).
+  // A present plane replaces the scalar surface and defines the water's
+  // roll/pitch reference for restoring loads. No clock or Unreal objects live
+  // here.
+  std::optional<LocalWaterPlane> local_water_plane;
 };
 
 struct FossenOtterParameters {
